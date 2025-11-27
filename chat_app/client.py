@@ -29,6 +29,11 @@ async def _printer(websocket: websockets.WebSocketClientProtocol) -> None:
             _print_history(payload.get("messages", []))
         elif payload.get("type") == "message":
             print(_format_message(payload.get("data", {})))
+        elif payload.get("type") == "notification":
+            data = payload.get("data", {})
+            text = data.get("text", "")
+            timestamp = data.get("timestamp", datetime.utcnow().isoformat(timespec="seconds"))
+            print(colorama.Fore.MAGENTA + f"[{timestamp}] {text}" + colorama.Style.RESET_ALL)
 
 
 def _print_history(messages: Iterable[Dict[str, Any]]) -> None:
@@ -56,6 +61,15 @@ async def _sender(websocket: websockets.WebSocketClientProtocol, username: str) 
 async def run_client(username: str, url: str = SERVER_URL) -> None:
     async with websockets.connect(url) as websocket:
         print(colorama.Fore.GREEN + f"Connected to {url} as {username}" + colorama.Style.RESET_ALL)
+        await websocket.send(
+            json.dumps(
+                {
+                    "type": "join",
+                    "user": username,
+                    "timestamp": datetime.utcnow().isoformat(timespec="seconds"),
+                }
+            )
+        )
         await asyncio.gather(_printer(websocket), _sender(websocket, username))
 
 

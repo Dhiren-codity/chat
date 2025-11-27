@@ -37,13 +37,14 @@ class ChatMessage:
 
 
 class ChatServer:
-    """Minimal broadcast chat server."""
+    """Minimal broadcast chat server with join/leave notifications."""
 
     def __init__(self, host: str = "127.0.0.1", port: int = 8765, history_limit: int = 50) -> None:
         self.host = host
         self.port = port
         self._history: Deque[ChatMessage] = deque(maxlen=history_limit)
         self._clients: Set[WebSocketServerProtocol] = set()
+        self._users: Dict[WebSocketServerProtocol, str] = {}
         self._server: Optional[websockets.server.Serve] = None
 
     async def _register(self, websocket: WebSocketServerProtocol) -> None:
@@ -53,7 +54,10 @@ class ChatServer:
 
     async def _unregister(self, websocket: WebSocketServerProtocol) -> None:
         self._clients.discard(websocket)
+        username = self._users.pop(websocket, None)
         LOGGER.info("Client %s disconnected", websocket.remote_address)
+        if username:
+            await self._broadcast(self._notification_payload(f"{username} left the chat"))
 
     async def _send_history(self, websocket: WebSocketServerProtocol) -> None:
         if not self._history:
@@ -67,14 +71,24 @@ class ChatServer:
             if client.closed:
                 dead_clients.append(client)
                 continue
-            if sender is not None and client == sender:
-                continue
             try:
                 await client.send(payload)
             except websockets.ConnectionClosed:
                 dead_clients.append(client)
         for client in dead_clients:
             self._clients.discard(client)
+
+    @staticmethod
+    def _notification_payload(message: str) -> str:
+        return json.dumps(
+            {
+                "type": "notification",
+                "data": {
+                    "text": message,
+                    "timestamp": datetime.utcnow().isoformat(timespec="seconds"),
+                },
+            }
+        )
 
     async def _handle(self, websocket: WebSocketServerProtocol) -> None:
         await self._register(websocket)
@@ -85,10 +99,23 @@ class ChatServer:
                 except json.JSONDecodeError:
                     LOGGER.warning("Discarding invalid payload: %s", raw_message)
                     continue
-                message = ChatMessage.from_wire(data)
-                self._history.append(message)
-                payload = json.dumps({"type": "message", "data": asdict(message)})
-                await self._broadcast(payload, sender=None)
+                msg_type = data.get("type")
+                if msg_type == "join":
+                    username = data.get("user", "anonymous")
+                    self._users[websocket] = username
+                    await self._broadcast(self._notification_payload(f"{username} joined the chat"))
+                    continue
+                if msg_type == "message":
+                    message = ChatMessage.from_wire(
+                        {
+                            "user": self._users.get(websocket, data.get("user", "anonymous")),
+                            "text": data.get("text", ""),
+                            "timestamp": data.get("timestamp"),
+                        }
+                    )
+                    self._history.append(message)
+                    payload = json.dumps({"type": "message", "data": asdict(message)})
+                    await self._broadcast(payload, sender=None)
         except websockets.ConnectionClosedOK:
             pass
         finally:
