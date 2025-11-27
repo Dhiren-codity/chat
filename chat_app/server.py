@@ -9,7 +9,7 @@ import signal
 from collections import deque
 from dataclasses import asdict, dataclass
 from datetime import datetime
-from typing import Deque, Dict, Optional, Set
+from typing import Deque, Dict, List, Optional, Set
 
 import websockets
 from websockets.server import WebSocketServerProtocol
@@ -37,13 +37,16 @@ class ChatMessage:
 
 
 class ChatServer:
-    """Minimal broadcast chat server."""
+    """Broadcast chat server with rich presence and private messaging."""
 
     def __init__(self, host: str = "127.0.0.1", port: int = 8765, history_limit: int = 50) -> None:
         self.host = host
         self.port = port
         self._history: Deque[ChatMessage] = deque(maxlen=history_limit)
         self._clients: Set[WebSocketServerProtocol] = set()
+        self._users: Dict[WebSocketServerProtocol, str] = {}
+        self._user_lookup: Dict[str, WebSocketServerProtocol] = {}
+        self._lower_usernames: Set[str] = set()
         self._server: Optional[websockets.server.Serve] = None
 
     async def _register(self, websocket: WebSocketServerProtocol) -> None:
@@ -53,7 +56,14 @@ class ChatServer:
 
     async def _unregister(self, websocket: WebSocketServerProtocol) -> None:
         self._clients.discard(websocket)
+        username = self._users.pop(websocket, None)
+        if username:
+            self._user_lookup.pop(username, None)
+            self._lower_usernames.discard(username.lower())
         LOGGER.info("Client %s disconnected", websocket.remote_address)
+        if username:
+            await self._broadcast(self._notification_payload(f"{username} left the chat"), exclude={websocket})
+            await self._broadcast(self._presence_payload())
 
     async def _send_history(self, websocket: WebSocketServerProtocol) -> None:
         if not self._history:
@@ -61,13 +71,18 @@ class ChatServer:
         payload = json.dumps({"type": "history", "messages": [asdict(msg) for msg in self._history]})
         await websocket.send(payload)
 
-    async def _broadcast(self, payload: str, sender: Optional[WebSocketServerProtocol] = None) -> None:
+    async def _broadcast(
+        self, payload: str, sender: Optional[WebSocketServerProtocol] = None, exclude: Optional[Set[WebSocketServerProtocol]] = None
+    ) -> None:
+        blocked = set(exclude or set())
+        if sender is not None:
+            blocked.add(sender)
         dead_clients = []
         for client in self._clients:
             if client.closed:
                 dead_clients.append(client)
                 continue
-            if sender is not None and client == sender:
+            if client in blocked:
                 continue
             try:
                 await client.send(payload)
@@ -75,6 +90,54 @@ class ChatServer:
                 dead_clients.append(client)
         for client in dead_clients:
             self._clients.discard(client)
+
+    @staticmethod
+    def _notification_payload(message: str) -> str:
+        return json.dumps(
+            {
+                "type": "notification",
+                "data": {
+                    "text": message,
+                    "timestamp": datetime.utcnow().isoformat(timespec="seconds"),
+                },
+            }
+        )
+
+    def _presence_payload(self) -> str:
+        return json.dumps({"type": "presence", "data": {"users": self._online_users()}})
+
+    def _online_users(self) -> List[str]:
+        return sorted(self._user_lookup.keys(), key=str.casefold)
+
+    def _claim_username(self, requested: str) -> str:
+        base = requested.strip() or "anonymous"
+        candidate = base
+        suffix = 1
+        while candidate.lower() in self._lower_usernames:
+            suffix += 1
+            candidate = f"{base}{suffix}"
+        self._lower_usernames.add(candidate.lower())
+        return candidate
+
+    async def _safe_send(self, websocket: WebSocketServerProtocol, payload: str) -> None:
+        try:
+            await websocket.send(payload)
+        except websockets.ConnectionClosed:
+            self._clients.discard(websocket)
+
+    async def _send_error(self, websocket: WebSocketServerProtocol, message: str) -> None:
+        await self._safe_send(
+            websocket,
+            json.dumps(
+                {
+                    "type": "error",
+                    "data": {
+                        "text": message,
+                        "timestamp": datetime.utcnow().isoformat(timespec="seconds"),
+                    },
+                }
+            ),
+        )
 
     async def _handle(self, websocket: WebSocketServerProtocol) -> None:
         await self._register(websocket)
@@ -85,10 +148,61 @@ class ChatServer:
                 except json.JSONDecodeError:
                     LOGGER.warning("Discarding invalid payload: %s", raw_message)
                     continue
-                message = ChatMessage.from_wire(data)
-                self._history.append(message)
-                payload = json.dumps({"type": "message", "data": asdict(message)})
-                await self._broadcast(payload, sender=None)
+                msg_type = data.get("type")
+                if msg_type == "join":
+                    requested_name = data.get("user", "anonymous")
+                    username = self._claim_username(requested_name)
+                    self._users[websocket] = username
+                    self._user_lookup[username] = websocket
+                    await self._safe_send(
+                        websocket,
+                        json.dumps(
+                            {
+                                "type": "welcome",
+                                "data": {"username": username, "users": self._online_users()},
+                            }
+                        ),
+                    )
+                    await self._broadcast(self._notification_payload(f"{username} joined the chat"), exclude={websocket})
+                    await self._broadcast(self._presence_payload())
+                    continue
+                if msg_type == "message":
+                    message = ChatMessage.from_wire(
+                        {
+                            "user": self._users.get(websocket, data.get("user", "anonymous")),
+                            "text": data.get("text", ""),
+                            "timestamp": data.get("timestamp"),
+                        }
+                    )
+                    self._history.append(message)
+                    payload = json.dumps({"type": "message", "data": asdict(message)})
+                    await self._broadcast(payload, sender=None)
+                    continue
+                if msg_type == "private":
+                    target_name = data.get("target")
+                    if not target_name:
+                        await self._send_error(websocket, "Missing target username for private message.")
+                        continue
+                    target_ws = self._user_lookup.get(target_name)
+                    if target_ws is None:
+                        await self._send_error(websocket, f"User '{target_name}' is not online.")
+                        continue
+                    sender_name = self._users.get(websocket, "anonymous")
+                    payload = json.dumps(
+                        {
+                            "type": "private",
+                            "data": {
+                                "user": sender_name,
+                                "target": target_name,
+                                "text": data.get("text", ""),
+                                "timestamp": datetime.utcnow().isoformat(timespec="seconds"),
+                            },
+                        }
+                    )
+                    await self._safe_send(target_ws, payload)
+                    if target_ws != websocket:
+                        await self._safe_send(websocket, payload)
+                    continue
         except websockets.ConnectionClosedOK:
             pass
         finally:
